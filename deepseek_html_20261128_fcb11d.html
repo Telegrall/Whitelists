@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Анализ доступности и белых списков</title>
+<style>
+    * { box-sizing: border-box; }
+    body {
+        font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+        max-width: 520px; margin: 30px auto; padding: 15px;
+        background: #f0f2f5; color: #1c1e21;
+    }
+    .card { background: #fff; padding: 24px; border-radius: 14px; box-shadow: 0 4px 15px rgba(0,0,0,.06); }
+    h2 { margin: 0 0 4px; font-size: 20px; }
+    .subtitle { font-size: 13px; color: #65676b; margin-bottom: 18px; line-height: 1.4; }
+
+    button {
+        width: 100%; padding: 12px; font-size: 16px; font-weight: 600;
+        background: #0066ff; color: #fff; border: none; border-radius: 8px;
+        cursor: pointer; transition: background .2s;
+    }
+    button:hover:not(:disabled) { background: #0052cc; }
+    button:disabled { background: #99c2ff; cursor: not-allowed; }
+
+    .prob-box { margin-top: 20px; padding: 16px; border-radius: 10px; text-align: center; display: none; }
+    .prob-value { font-size: 32px; font-weight: 800; margin: 5px 0; line-height: 1.1; }
+    .prob-desc { font-size: 14px; opacity: .95; line-height: 1.4; }
+
+    .failed-box {
+        margin-top: 15px; padding: 12px; background: #fff1f0;
+        border: 1px solid #ffa39e; border-radius: 8px;
+        color: #cf1322; font-size: 14px; display: none; line-height: 1.4;
+    }
+
+    .section-title {
+        font-size: 12px; text-transform: uppercase; letter-spacing: .5px;
+        color: #65676b; margin: 20px 0 8px; font-weight: 700;
+    }
+    .item {
+        display: flex; justify-content: space-between; align-items: center;
+        padding: 8px 0; border-bottom: 1px solid #f0f2f5; font-size: 15px;
+    }
+    .item:last-child { border-bottom: none; }
+    .ok { color: #1a7f37; font-weight: 600; }
+    .fail { color: #cf222e; font-weight: 600; }
+    .pending { color: #8a8d91; font-weight: 600; }
+
+    .note { margin-top: 18px; font-size: 12px; color: #8a8d91; line-height: 1.45; }
+    .stamp { margin-top: 14px; font-size: 12px; color: #8a8d91; text-align: center; }
+</style>
+</head>
+<body>
+
+<div class="card">
+    <h2>Проверка фильтрации сети</h2>
+    <div class="subtitle">
+        Скрипт проверяет доступность зарубежных сервисов и сайтов РФ,
+        чтобы оценить вероятность работы интернета в режиме «белых списков».
+    </div>
+
+    <button id="btn" onclick="runTest()">Запустить проверку</button>
+
+    <!-- Блок вероятности -->
+    <div id="probBox" class="prob-box">
+        <div style="font-size:13px; text-transform:uppercase; font-weight:600;">Вероятность «белых списков»</div>
+        <div id="probValue" class="prob-value">0%</div>
+        <div id="probDesc" class="prob-desc"></div>
+    </div>
+
+    <!-- Список упавших сайтов -->
+    <div id="failedBox" class="failed-box"></div>
+
+    <!-- Детальный список -->
+    <div id="details" style="display:none;">
+        <div class="section-title">Целевые сервисы</div>
+        <div id="globalList"></div>
+
+        <div class="section-title">Контроль РФ (базовая связь)</div>
+        <div id="ruList"></div>
+
+        <div class="stamp" id="stamp"></div>
+    </div>
+
+    <div class="note">
+        ⓘ Проверка выполняется в браузере методом «слепого» запроса (fetch no-cors).
+        Результат показывает только факт соединения с сервером и не гарантирует
+        полную загрузку страницы. Точность зависит от настроек браузера и VPN.
+    </div>
+</div>
+
+<script>
+const targets = [
+    // Целевая группа (зарубежные сервисы)
+    { name: 'Google',     url: 'https://www.google.com',  group: 'global' },
+    { name: 'Wikipedia',  url: 'https://wikipedia.org',   group: 'global' },
+    { name: 'GitHub',     url: 'https://github.com',      group: 'global' },
+    { name: 'DeepSeek',   url: 'https://deepseek.com',    group: 'global' },
+    { name: 'Perplexity', url: 'https://perplexity.ai',   group: 'global' },
+
+    // Контрольная группа (РФ)
+    { name: 'Яндекс',     url: 'https://ya.ru',           group: 'ru' },
+    { name: 'ВКонтакте',  url: 'https://vk.com',          group: 'ru' },
+    { name: 'Госуслуги',  url: 'https://gosuslugi.ru',    group: 'ru' }
+];
+
+/**
+ * Проверка доступности сайта.
+ * fetch с mode:'no-cors' возвращает «непрозрачный» ответ, если сервер
+ * ответил хоть чем-то. Сетевой сбой / сброс соединения / таймаут → reject.
+ */
+async function checkSite(url, timeout = 5000) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeout);
+
+    try {
+        await fetch(url + '?nocache=' + Math.random(), {
+            mode: 'no-cors',
+            cache: 'no-store',
+            signal: controller.signal,
+            redirect: 'follow'
+        });
+        return true;
+    } catch (e) {
+        return false;
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+function renderRow(site, state) {
+    let cls, label;
+    if (state === 'pending') { cls = 'pending'; label = '⋯ Проверка'; }
+    else if (state === 'ok') { cls = 'ok';      label = '● Работает'; }
+    else                     { cls = 'fail';    label = '✕ Недоступен'; }
+
+    return `<div class="item"><span>${site.name}</span><span class="${cls}">${label}</span></div>`;
+}
+
+async function runTest() {
+    const btn       = document.getElementById('btn');
+    const probBox   = document.getElementById('probBox');
+    const failedBox = document.getElementById('failedBox');
+    const details   = document.getElementById('details');
+
+    btn.disabled = true;
+    btn.textContent = 'Идёт опрос серверов…';
+    probBox.style.display   = 'none';
+    failedBox.style.display = 'none';
+    details.style.display   = 'block';
+
+    // Предварительная отрисовка списка в состоянии «проверка»
+    document.getElementById('globalList').innerHTML =
+        targets.filter(s => s.group === 'global').map(s => renderRow(s, 'pending')).join('');
+    document.getElementById('ruList').innerHTML =
+        targets.filter(s => s.group === 'ru').map(s => renderRow(s, 'pending')).join('');
+    document.getElementById('stamp').textContent = '';
+
+    // Параллельный опрос всех серверов
+    const results = await Promise.all(targets.map(async (site) => {
+        const isOk = await checkSite(site.url);
+        return { ...site, isOk };
+    }));
+
+    let ruTotal = 0, ruOk = 0;
+    let globalTotal = 0, globalFailed = [];
+    let globalHtml = '', ruHtml = '';
+
+    results.forEach(site => {
+        const row = renderRow(site, site.isOk ? 'ok' : 'fail');
+
+        if (site.group === 'ru') {
+            ruTotal++;
+            if (site.isOk) ruOk++;
+            ruHtml += row;
+        } else {
+            globalTotal++;
+            if (!site.isOk) globalFailed.push(site.name);
+            globalHtml += row;
+        }
+    });
+
+    document.getElementById('globalList').innerHTML = globalHtml;
+    document.getElementById('ruList').innerHTML = ruHtml;
+    document.getElementById('stamp').textContent =
+        'Проверено: ' + new Date().toLocaleString('ru-RU');
+
+    // Список неработающих сайтов
+    if (globalFailed.length > 0) {
+        failedBox.style.display = 'block';
+        failedBox.innerHTML = `<strong>Не работают:</strong> ${globalFailed.join(', ')}`;
+    }
+
+    // Расчёт вероятности белых списков
+    const probValue = document.getElementById('probValue');
+    const probDesc  = document.getElementById('probDesc');
+    probBox.style.display = 'block';
+
+    if (ruOk === 0) {
+        probBox.style.background = '#f0f2f5';
+        probBox.style.color = '#595959';
+        probValue.textContent = '0%';
+        probDesc.textContent =
+            'Нет связи даже с сайтами РФ. Скорее всего, просто пропал интернет или сбоит DNS.';
+    } else if (globalFailed.length === 0) {
+        probBox.style.background = '#dafbe1';
+        probBox.style.color = '#1a7f37';
+        probValue.textContent = '0%';
+        probDesc.textContent =
+            'Все целевые сервисы доступны. Интернет работает свободно.';
+    } else if (globalFailed.length === globalTotal) {
+        probBox.style.background = '#ffebe9';
+        probBox.style.color = '#cf222e';
+        probValue.textContent = '99%';
+        probDesc.textContent =
+            'Сайты РФ открываются, но все зарубежные ресурсы заблокированы. Очень похоже на режим «белых списков».';
+    } else {
+        const percent = Math.round((globalFailed.length / globalTotal) * 100);
+        probBox.style.background = '#fff8c5';
+        probBox.style.color = '#9a6700';
+        probValue.textContent = `~${percent}%`;
+        probDesc.textContent =
+            `Частичная недоступность (${globalFailed.length} из ${globalTotal}). Возможна точечная блокировка, ТСПУ или сбой у самих сервисов.`;
+    }
+
+    // Дополнительная пометка, если часть сайтов РФ тоже не отвечает
+    if (ruOk > 0 && ruOk < ruTotal) {
+        probDesc.textContent += ` Внимание: часть сайтов РФ также недоступна (${ruOk} из ${ruTotal}) — возможны проблемы у провайдера.`;
+    }
+
+    btn.disabled = false;
+    btn.textContent = 'Проверить ещё раз';
+}
+
+window.addEventListener('load', runTest);
+</script>
+
+</body>
+</html>
